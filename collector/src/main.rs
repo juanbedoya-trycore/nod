@@ -1,7 +1,7 @@
 //! nod-collector: la línea de comandos. Los argumentos se leen a mano: son pocos, y así la ayuda y los errores
 //! salen en español sin arrastrar un parser.
 
-use nod_collector::{import_file, limits, report, server, store, time};
+use nod_collector::{import_file, limits, profile, report, server, store, time};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -12,7 +12,10 @@ Uso:
   nod-collector serve  [--listen 127.0.0.1:8787] [--db <ruta>] [--token-file <ruta>]
   nod-collector import <fichero.jsonl>... [--db <ruta>]
   nod-collector report [--task T] [--session S] [--since 7d|24h|<fecha>] [--json] [--db <ruta>]
+  nod-collector profile [--account EMAIL] [--since 30d|<fecha>] [--json] [--db <ruta>]
   nod-collector limits [--from-file <events.jsonl>] [--db <ruta>] [--instance I] [--format tmux|text|json]
+
+profile: tus estadísticas por cuenta (tareas, herramientas, comandos y semanas), calculadas aquí.
 
 La db por defecto es $XDG_STATE_HOME/nod/nod.db (o ~/.local/state/nod/nod.db).
 Las fechas de --since son YYYY-MM-DD o RFC 3339; sin zona se leen en UTC.
@@ -145,23 +148,33 @@ fn import(a: &Args) -> Result<ExitCode, String> {
     Ok(code)
 }
 
+fn since(a: &Args) -> Result<Option<i64>, String> {
+    match a.get("since") {
+        None => Ok(None),
+        Some(s) => Ok(Some(time::parse_since(s, time::now_ms()).ok_or(
+            format!("--since {s}: usa 30m, 24h, 7d, 2w, YYYY-MM-DD o una fecha RFC 3339"),
+        )?)),
+    }
+}
+
+fn read_events(
+    a: &Args,
+    filter: &store::Filter,
+) -> Result<Vec<nod_collector::envelope::Event>, String> {
+    match store::Store::open_read_only(&a.db())? {
+        Some(st) => st.events(filter),
+        None => Ok(Vec::new()),
+    }
+}
+
 fn report(a: &Args) -> Result<(), String> {
-    let since = match a.get("since") {
-        None => None,
-        Some(s) => Some(time::parse_since(s, time::now_ms()).ok_or(format!(
-            "--since {s}: usa 30m, 24h, 7d, 2w, YYYY-MM-DD o una fecha RFC 3339"
-        ))?),
-    };
     let filter = store::Filter {
         task: a.get("task").map(String::from),
         session: a.get("session").map(String::from),
-        since,
+        since: since(a)?,
+        account: None,
     };
-    let db = a.db();
-    let events = match store::Store::open_read_only(&db)? {
-        Some(st) => st.events(&filter)?,
-        None => Vec::new(),
-    };
+    let events = read_events(a, &filter)?;
     let r = report::build(&events, filter.session.is_some());
     if a.flag("json") {
         println!(
@@ -170,6 +183,24 @@ fn report(a: &Args) -> Result<(), String> {
         );
     } else {
         print!("{}", report::render(&r));
+    }
+    Ok(())
+}
+
+fn profile_cmd(a: &Args) -> Result<(), String> {
+    let filter = store::Filter {
+        since: since(a)?,
+        account: a.get("account").map(String::from),
+        ..Default::default()
+    };
+    let p = profile::build(&read_events(a, &filter)?);
+    if a.flag("json") {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&p).map_err(|e| e.to_string())?
+        );
+    } else {
+        print!("{}", profile::render(&p));
     }
     Ok(())
 }
@@ -217,6 +248,8 @@ fn main() -> ExitCode {
         "import" => Args::parse(rest, &["db"], &[]).and_then(|a| import(&a)),
         "report" => Args::parse(rest, &["task", "session", "since", "db"], &["json"])
             .and_then(|a| report(&a).map(|_| ExitCode::SUCCESS)),
+        "profile" => Args::parse(rest, &["account", "since", "db"], &["json"])
+            .and_then(|a| profile_cmd(&a).map(|_| ExitCode::SUCCESS)),
         "limits" => Args::parse(rest, &["from-file", "db", "format", "instance"], &[])
             .and_then(|a| limits_cmd(&a).map(|_| ExitCode::SUCCESS)),
         other => Err(format!("comando desconocido: {other} (prueba --help)")),
