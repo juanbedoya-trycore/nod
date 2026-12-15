@@ -9,7 +9,8 @@ uso para la barra de tmux.
 nod-collector serve  [--listen 127.0.0.1:8787] [--db <ruta>] [--token-file <ruta>]
 nod-collector import <fichero.jsonl>... [--db <ruta>]
 nod-collector report [--task T] [--session S] [--since 7d|24h|<fecha>] [--json] [--db <ruta>]
-nod-collector limits [--from-file <events.jsonl>] [--db <ruta>] [--instance I] [--format tmux|text|json]
+nod-collector profile [--account EMAIL] [--since 30d|<fecha>] [--json] [--db <ruta>]
+nod-collector limits [--from-file <events.jsonl>] [--db <ruta>] [--instance I | --session S] [--format tmux|text|json]
 ```
 
 La db por defecto es `$XDG_STATE_HOME/nod/nod.db`, o `~/.local/state/nod/nod.db`.
@@ -29,11 +30,36 @@ inválidas (una línea a medio escribir, un sobre de otra versión) se saltan y 
 sesión y la muestra en el grupo. `--since` acepta `30m`, `24h`, `7d`, `2w`, `YYYY-MM-DD` o RFC 3339 (sin zona,
 UTC). `--json` da la misma estructura que la tabla, con nombres de campo estables.
 
+**profile.** Tus estadísticas, una vista por cuenta (`source.account.email`; con `redactado`, el hash). Las
+cuentas con email van primero y los eventos sin cuenta al final: los de OpenCode, que no la emite, y los
+recibidos antes de que el collector la guardara. Cada perfil trae:
+
+- de dónde vienen los datos: instancias, agentes con su versión, perfiles y privacidad;
+- el resumen de `report` sobre todos sus eventos, más el tiempo de sesión (Σ `session.end.duration_ms`; las
+  sesiones abiertas no cuentan);
+- las tareas, de la última a la primera: tiempo del agente, sesiones, tokens, costo, interrupciones, bucles y
+  de cuándo a cuándo se trabajó en ellas;
+- las tools, de la que más falla a la que menos: usos (`tool.result`), fallos (`ok: false` sin `rejected`),
+  rechazadas (`rejected: true`: la persona dijo que no), tasa de fallo, mediana y percentil 95 de
+  `duration_ms`, bucles y permisos preguntados y negados;
+- los comandos de barra (`command.name`), del más usado al menos;
+- las semanas UTC, de lunes a lunes: sesiones, tiempo de sesión y del agente, prompts tuyos, fallos y usos de
+  tools, e interrupciones.
+
+`--account` filtra una cuenta y `--json` da la estructura con nombres de campo estables. Se calcula al
+consultarlo, en esta máquina: no hace falta que esté `serve`, y nada sale de aquí.
+
+La cuenta (y `host_version` y `machine`) se guarda una vez por ejecución en la tabla `sources`. Una base de
+datos anterior recibe la tabla al abrirse para escribir. Abierta en solo lectura no se toca: sus eventos salen sin
+cuenta.
+
 **limits.** Los límites de 5 h y 7 días del último `usage` con `limits`, de la db o leyendo el fichero de
 eventos desde el final (sin collector). `tmux` da `5h 37% ↻2h10 · 7d 12%`: rojo (`#[fg=red]`) desde el 80 %,
 amarillo desde el 50 % (sobre el porcentaje redondeado que se ve) y `↻` con lo que falta para el `resets_at`
 del límite de 5 h. Un límite cuya renovación ya pasó no se muestra: su porcentaje es de la ventana anterior. Sin
-datos, la salida queda vacía y sale con 0.
+datos, la salida queda vacía y sale con 0. Con `--session S`, `tmux` antepone el contexto de esa sesión
+(`ctx 63% · 5h 18% ↻2h10 · 7d 24%`, mismos colores) y los límites salen de su instancia, es decir, de su cuenta:
+sirve para mostrar en tmux los datos del Claude que corre en un pane concreto.
 
 ## Cómo se calcula cada métrica
 

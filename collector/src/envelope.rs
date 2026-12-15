@@ -6,6 +6,15 @@
 
 use serde_json::{Map, Value};
 
+/// `source.account` (§2): la cuenta con la que se inició sesión en el agente. Con `redactado`, `email` y `org`
+/// llegan como hash y no llega `name`.
+#[derive(Debug, Default, Clone, PartialEq, Eq, PartialOrd, Ord, serde::Serialize)]
+pub struct Account {
+    pub email: Option<String>,
+    pub name: Option<String>,
+    pub org: Option<String>,
+}
+
 /// Un evento ya validado, con lo del sobre que hace falta para guardarlo.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Event {
@@ -21,6 +30,10 @@ pub struct Event {
     pub privacy: String,
     pub host: String,
     pub profile: String,
+    /// Del sobre, opcionales: los mismos para todos los eventos de una ejecución (`instance`, `run`).
+    pub host_version: Option<String>,
+    pub machine: Option<String>,
+    pub account: Option<Account>,
     pub data: Value,
 }
 
@@ -198,9 +211,17 @@ pub fn parse_envelope(v: &Value) -> Result<Vec<Event>, String> {
     if !matches!(privacy, "completo" | "redactado" | "trabajo") {
         return Err(format!("source.privacy no válida: {privacy:?}"));
     }
-    for k in ["host_version", "machine"] {
-        opt_str(src, k, "source")?;
-    }
+    let host_version = opt_str(src, "host_version", "source")?;
+    let machine = opt_str(src, "machine", "source")?;
+    let account = match src.get("account") {
+        None => None,
+        Some(Value::Object(a)) => Some(Account {
+            email: opt_str(a, "email", "source.account")?,
+            name: opt_str(a, "name", "source.account")?,
+            org: opt_str(a, "org", "source.account")?,
+        }),
+        Some(_) => return Err("source.account: debe ser un objeto".into()),
+    };
     let events = o
         .get("events")
         .and_then(Value::as_array)
@@ -240,6 +261,9 @@ pub fn parse_envelope(v: &Value) -> Result<Vec<Event>, String> {
             privacy: privacy.into(),
             host: host.into(),
             profile: profile.into(),
+            host_version: host_version.clone(),
+            machine: machine.clone(),
+            account: account.clone(),
             data: e["data"].clone(),
         });
     }

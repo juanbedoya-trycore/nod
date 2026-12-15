@@ -1,22 +1,5 @@
 // Nod para OpenCode. Generado por scripts/bundle.mjs desde src/: no editar a mano.
 
-// src/core/events.ts
-var NOD_VERSION = 1;
-var PRIVACY_LEVELS = ["completo", "redactado", "trabajo"];
-function addUsage(a, b) {
-  if (b === void 0) return a;
-  const out = {
-    input: a.input + b.input,
-    output: a.output + b.output,
-    cache_read: a.cache_read + b.cache_read,
-    cache_write: a.cache_write + b.cache_write
-  };
-  const model = b.model ?? a.model;
-  if (model !== void 0) out.model = model;
-  return out;
-}
-var ZERO_USAGE = { input: 0, output: 0, cache_read: 0, cache_write: 0 };
-
 // src/core/privacy.ts
 var TEXT_FIELDS = ["text", "answer", "input", "description", "cwd", "title", "links", "remote_session"];
 var FREE_REASON = /* @__PURE__ */ new Set(["permission.request"]);
@@ -119,6 +102,36 @@ function isLocalUrl(url) {
     return false;
   }
 }
+
+// src/core/account.ts
+function accountFor(a, p) {
+  if (p === "redactado") {
+    const out2 = { email: `h-${shortHash(a.email)}` };
+    if (a.org !== void 0) out2.org = `h-${shortHash(a.org)}`;
+    return out2;
+  }
+  const out = { email: a.email };
+  if (p === "completo" && a.name !== void 0) out.name = a.name;
+  if (a.org !== void 0) out.org = a.org;
+  return out;
+}
+
+// src/core/events.ts
+var NOD_VERSION = 1;
+var PRIVACY_LEVELS = ["completo", "redactado", "trabajo"];
+function addUsage(a, b) {
+  if (b === void 0) return a;
+  const out = {
+    input: a.input + b.input,
+    output: a.output + b.output,
+    cache_read: a.cache_read + b.cache_read,
+    cache_write: a.cache_write + b.cache_write
+  };
+  const model = b.model ?? a.model;
+  if (model !== void 0) out.model = model;
+  return out;
+}
+var ZERO_USAGE = { input: 0, output: 0, cache_read: 0, cache_write: 0 };
 
 // src/core/config.ts
 var HOLD_MS_DEFAULT = 2e4;
@@ -5055,8 +5068,8 @@ var base64EncodeOutputStream = function() {
   };
   return _this;
 };
-var base64DecodeInputStream = function(str2) {
-  const _str = str2;
+var base64DecodeInputStream = function(str3) {
+  const _str = str3;
   let _pos = 0;
   let _buffer = 0;
   let _buflen = 0;
@@ -6427,6 +6440,36 @@ var Outbox = class {
   }
 };
 
+// src/core/trycore.ts
+var TRYCORE_STATE = [".claude/state/runtime-projection.json", ".claude/state/build-state.json"];
+var str2 = (v) => typeof v === "string" && v.trim() !== "" ? v.trim() : void 0;
+function sliceFrom(text) {
+  let doc;
+  try {
+    doc = JSON.parse(text);
+  } catch {
+    return void 0;
+  }
+  if (doc === null || typeof doc !== "object" || !("active_slice" in doc)) return void 0;
+  const s = doc.active_slice;
+  if (s === null || typeof s !== "object") return null;
+  const sl = s;
+  const task = str2(sl.epic_code) ?? str2(sl.epica);
+  if (task === void 0) return null;
+  const hus = (Array.isArray(sl.hus) ? sl.hus : []).map((h) => str2(h) ?? (h !== null && typeof h === "object" ? str2(h.code) ?? str2(h.id) : void 0)).filter((h) => h !== void 0);
+  const title = [str2(sl.epic_title), hus.length > 0 ? hus.join(", ") : void 0].filter((t) => t !== void 0).join(" \xB7 ");
+  return title === "" ? { task } : { task, title };
+}
+async function trycoreSlice(read, root) {
+  for (const rel of TRYCORE_STATE) {
+    const text = await read(`${root.replace(/\/+$/, "")}/${rel}`).catch(() => void 0);
+    if (text === void 0) continue;
+    const slice = sliceFrom(text);
+    if (slice !== void 0) return slice ?? void 0;
+  }
+  return void 0;
+}
+
 // src/core/engine.ts
 var COMMAND_DESCRIPTION = "Nod: estado de la sesi\xF3n, los destinos y el canal de control; /nod tarea, privacidad, pausa, reanuda, emparejar, aprobadores, lejos, cerca";
 var KEYS = {
@@ -6436,6 +6479,7 @@ var KEYS = {
   privacy: "nod.privacy"
 };
 var URGENT = /* @__PURE__ */ new Set(["turn.end", "session.end", "permission.request", "agent.end"]);
+var PROMPTS_HUMANOS = /* @__PURE__ */ new Set(["composer", "cli", "command", "sdk"]);
 var USAGE = [
   "uso: /nod [estado | tarea [<id> [t\xEDtulo] | fin] | privacidad [completo|redactado|trabajo] | pausa | reanuda | emparejar | aprobadores [quitar <kid>] | lejos | cerca | ayuda]"
 ].join("\n");
@@ -6458,6 +6502,12 @@ var NodEngine = class {
   timer;
   stats = freshStats();
   session;
+  /** De dónde salió la tarea en curso (`command`, `env`, `trycore`, `branch`): lo que fija el humano no se pisa. */
+  taskSource;
+  /** Raíz del proyecto de la sesión, donde se busca el estado del arnés de Trycore. */
+  root;
+  /** Llamadas a Bash de esta sesión que invocan `slice-ops` (al terminar se vuelve a mirar el slice). */
+  sliceOps = /* @__PURE__ */ new Set();
   /** Todo el trabajo va en fila: el adaptador no espera (no retrasa al agente) y el orden se conserva. */
   chain = Promise.resolve();
   /** Esta ejecución del agente (un proceso): `seq` empieza en 1 y es único dentro de ella (Nod v1 §1.3). */
@@ -6476,11 +6526,11 @@ var NodEngine = class {
       this.started.add(session);
       this.stats = freshStats();
       const out = this.norm.sessionStart(now, session, info);
-      if (this.norm.task === void 0) {
-        const fromBranch = taskFromBranch(info.repo?.branch);
-        if (rt.config.task !== void 0) out.push(...this.norm.setTask(now, session, rt.config.task, void 0, "env"));
-        else if (fromBranch !== void 0) out.push(...this.norm.setTask(now, session, fromBranch, void 0, "branch"));
-      }
+      this.root = info.repo?.root ?? info.cwd;
+      if (this.norm.task === void 0 && rt.config.task !== void 0) out.push(...this.setTask(now, session, rt.config.task, void 0, "env"));
+      out.push(...await this.harnessTask(p, now, session));
+      const fromBranch = taskFromBranch(info.repo?.branch);
+      if (this.norm.task === void 0 && fromBranch !== void 0) out.push(...this.setTask(now, session, fromBranch, void 0, "branch"));
       this.channel.sessionStarted(p, this.ctx(rt), session);
       return out;
     });
@@ -6492,7 +6542,10 @@ var NodEngine = class {
     });
   }
   async promptSubmit(p, session, text, origin) {
-    await this.guard(p, "prompt.submit", async (now) => this.norm.promptSubmit(now, session, { text, origin }));
+    await this.guard(p, "prompt.submit", async (now) => [
+      ...PROMPTS_HUMANOS.has(origin) ? await this.harnessTask(p, now, session) : [],
+      ...this.norm.promptSubmit(now, session, { text, origin })
+    ]);
   }
   async turnStart(p, session, turn, agent) {
     await this.guard(p, "turn.start", async (now) => {
@@ -6516,6 +6569,8 @@ var NodEngine = class {
     });
   }
   async toolCall(p, session, c) {
+    const cmd = c.input?.command;
+    if (/^bash$/i.test(c.tool) && typeof cmd === "string" && /slice-ops/.test(cmd)) this.sliceOps.add(c.toolUseId);
     await this.guard(p, "tool.call", async (now) => this.norm.toolCall(now, session, c));
   }
   async toolCheck(p, session, id, tool, decision, reason, checkMs) {
@@ -6559,7 +6614,13 @@ var NodEngine = class {
     });
   }
   async toolResult(p, session, r) {
-    await this.guard(p, "tool.result", async (now) => this.norm.toolResult(now, session, r));
+    const slice = this.sliceOps.delete(r.toolUseId);
+    await this.guard(p, "tool.result", async (now) => [
+      ...this.norm.toolResult(now, session, r),
+      // Tras el archive el slice desaparece, pero lo que sigue en el turno (la reflexión) es trabajo de esa
+      // épica: se conserva hasta el siguiente prompt del humano.
+      ...slice ? await this.harnessTask(p, now, session, true) : []
+    ]);
   }
   async agentSpawn(p, session, a) {
     await this.guard(p, "agent.spawn", async (now) => this.norm.agentSpawn(now, session, a));
@@ -6649,7 +6710,24 @@ var NodEngine = class {
     const s = { instance: rt.config.instance, run, host: rt.info.host, profile: rt.info.profile, privacy };
     if (rt.info.hostVersion !== void 0) s.host_version = rt.info.hostVersion;
     if (rt.info.machine !== void 0 && privacy === "completo") s.machine = rt.info.machine;
+    if (rt.info.account !== void 0) s.account = accountFor(rt.info.account, privacy);
     return s;
+  }
+  setTask(now, session, task, title, source) {
+    this.taskSource = task === void 0 && source !== "command" ? void 0 : source;
+    return this.norm.setTask(now, session, task, title, source);
+  }
+  /**
+   * La tarea según el slice activo del arnés de Trycore, si cambió. No pisa lo que fijó el humano (`/nod tarea`,
+   * NOD_TASK); sí la rama, que es una pista más débil. Si el arnés deja de tener slice, cierra la tarea que puso,
+   * salvo con `keep`: entonces la conserva (un archive a mitad de turno) y la cierra el siguiente prompt del humano.
+   */
+  async harnessTask(p, now, session, keep = false) {
+    if (this.taskSource === "command" || this.taskSource === "env" || this.root === void 0) return [];
+    const slice = await trycoreSlice(p.read, this.root);
+    if (slice === void 0) return this.taskSource === "trycore" && !keep ? this.setTask(now, session, void 0, void 0, "trycore") : [];
+    if (this.taskSource === "trycore" && slice.task === this.norm.task) return [];
+    return this.setTask(now, session, slice.task, slice.title, "trycore");
   }
   ctx(rt) {
     return { enabled: rt.config.enabled, config: rt.config.control, privacy: rt.privacy, instance: rt.config.instance, env: rt.env };
@@ -6803,8 +6881,8 @@ var NodEngine = class {
       const clear = rest.length === 1 && /^(fin|ninguna|none|clear|-)$/i.test(rest[0]);
       const id = clear ? void 0 : rest[0];
       const title = clear || rest.length < 2 ? void 0 : rest.slice(1).join(" ");
-      if (rt.config.enabled) await this.guard(p, "task.set", async (at) => this.norm.setTask(at, this.session ?? session, id, title, "command"));
-      else this.norm.task = id;
+      if (rt.config.enabled) await this.guard(p, "task.set", async (at) => this.setTask(at, this.session ?? session, id, title, "command"));
+      else [this.norm.task, this.taskSource] = [id, "command"];
       return id === void 0 ? "tarea cerrada: lo que sigue no se asocia a ninguna" : `tarea: ${id}${title ? ` (${title})` : ""}. Todo lo que siga en esta sesi\xF3n cuenta para ella.`;
     }
     return await this.channel.command(p, this.ctx(rt), v, rest) ?? USAGE;
@@ -6815,7 +6893,7 @@ var NodEngine = class {
     const tok = (n) => n >= 1e6 ? `${(n / 1e6).toFixed(1)} M` : n >= 1e3 ? `${Math.round(n / 1e3)} k` : String(n);
     const lines = [
       rt.config.enabled ? rt.paused ? "en pausa (los eventos esperan en la cola: /nod reanuda)" : "observando" : "desactivado (NOD_OFF=1)",
-      `  instancia ${rt.config.instance} \xB7 perfil ${rt.info.profile} \xB7 privacidad ${rt.privacy}${this.norm.task ? ` \xB7 tarea ${this.norm.task}` : ""}`,
+      `  instancia ${rt.config.instance} \xB7 perfil ${rt.info.profile}${rt.info.account ? ` \xB7 cuenta ${rt.info.account.email}` : ""} \xB7 privacidad ${rt.privacy}${this.norm.task ? ` \xB7 tarea ${this.norm.task}` : ""}`,
       `  configuraci\xF3n: ${rt.config.source}`,
       "  destinos:"
     ];

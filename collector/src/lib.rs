@@ -3,6 +3,7 @@
 
 pub mod envelope;
 pub mod limits;
+pub mod profile;
 pub mod report;
 pub mod server;
 pub mod store;

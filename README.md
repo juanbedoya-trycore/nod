@@ -14,23 +14,25 @@ sale de tu máquina.
 En Claude Code (2.1.296 o más reciente):
 
 ```
-/plugin install nod --marketplace juan52878911/nod
+/plugin install nod --marketplace juanbedoya-trycore/nod
 ```
 
 o desde la terminal, en el perfil que quieras:
 
 ```sh
-claude plugin marketplace add juan52878911/nod
+claude plugin marketplace add juanbedoya-trycore/nod
 claude plugin install nod@nod --scope user
 ```
 
 Abre una sesión nueva y escribe `/nod`.
 
+Si eres del equipo de Trycore, sigue [la guía del equipo](docs/equipo.md).
+
 ### Con Nix (home-manager)
 
 ```nix
 # flake.nix
-inputs.nod.url = "github:juan52878911/nod";
+inputs.nod.url = "github:juanbedoya-trycore/nod";
 
 # módulo de home-manager
 imports = [ inputs.nod.homeManagerModules.default ];
@@ -61,7 +63,7 @@ proyectos) y de `<proyecto>/.opencode/plugins/` (solo ese). El plugin es un fich
 
 ```sh
 mkdir -p ~/.config/opencode/plugins
-curl -fsSL https://raw.githubusercontent.com/juan52878911/nod/main/bundle/opencode.js -o ~/.config/opencode/plugins/nod.js
+curl -fsSL https://raw.githubusercontent.com/juanbedoya-trycore/nod/main/bundle/opencode.js -o ~/.config/opencode/plugins/nod.js
 ```
 
 o, desde un clon, `cp bundle/opencode.js ~/.config/opencode/plugins/nod.js`. Con Nix,
@@ -95,7 +97,7 @@ Lo que cambia respecto de Claude Code, por lo que da la API de plugins de OpenCo
 | ¿Cuántos turnos hace el agente por cada prompt mío? | `prompt.submit` con `origin: "composer"` frente a `turn.step` |
 | ¿Interrumpí o reescribí? | `turn.end.outcome = "aborted"`, `prompt.submit.edit` (`revised`, `recalled`, `typing_ms`) |
 | ¿Cuántos tokens y cuánta caché por tarea? | Σ `turn.step.usage` (incluye subagentes; `turn.end` y `agent.end` son agregados, no se suman), agrupado por `task` |
-| ¿Qué commits salieron de cada tarea? | `vcs.commit` (sha, rama), con la tarea deducida de la rama o de `/nod tarea` |
+| ¿Qué commits salieron de cada tarea? | `vcs.commit` (sha, rama), con la tarea deducida de la rama, del slice activo del arnés de Trycore o de `/nod tarea` |
 | ¿Cuánto me queda del límite de 5 h? | `usage.limits` (5 h y 7 días, con su renovación), `usage.context`, `usage.cost_usd` |
 
 Las señales humanas (aprobar o negar, interrumpir, reescribir un prompt) solo las ve un mod: no existen en los

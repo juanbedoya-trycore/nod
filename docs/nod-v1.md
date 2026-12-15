@@ -45,7 +45,8 @@ ella `seq` empieza en 1 y crece de uno en uno. La identidad de un evento es (`so
 {
   "nod": 1,
   "source": { "instance": "personal-3fa9c2d1", "run": "9b1e44a0", "host": "claude", "host_version": "2.1.296",
-              "machine": "mbp", "profile": "personal", "privacy": "completo" },
+              "machine": "mbp", "profile": "personal",
+              "account": { "email": "ana@acme.com", "name": "Ana Ruiz", "org": "Acme" }, "privacy": "completo" },
   "events": [ { "seq": 1, "ts": 1791838903681, "type": "session.start", "session": "6d4b…", "data": { } } ]
 }
 ```
@@ -59,6 +60,7 @@ ella `seq` empieza en 1 y crece de uno en uno. La identidad de un evento es (`so
 | `source.host_version` | versión del agente, *opc.* |
 | `source.machine` | nombre corto de la máquina, *opc.*; solo con privacidad `completo` |
 | `source.profile` | perfil del agente (el nombre de su directorio de configuración) |
+| `source.account` | cuenta con la que se inició sesión en el agente, *opc.*: `email`, `name` y `org` (en Claude Code, la del `oauthAccount` del `.claude.json` del perfil; con suscripción de empresa, la de quien lo usa). Con `redactado`, `email` y `org` van como hash `h-xxxxxxxx` y no va `name`; con `trabajo`, sin `name`. OpenCode no la emite |
 | `source.privacy` | perfil de privacidad aplicado a estos eventos (§4) |
 
 ## 3. Eventos
@@ -94,7 +96,7 @@ Tiempos en `*_ms`; tokens en `usage` = `{ "input", "output", "cache_read", "cach
 | `agent.end` | acaba un turno del subagente | `agent`, `duration_ms`, `usage` (acumulado desde su arranque; si hay varios, vale el último) |
 | `usage` | instantánea de consumo, al final de cada turno principal | al menos uno de: `context` {`tokens`, `window`, `percent`}, `limits` [{`kind` (`five_hour`, `seven_day`; otros posibles), `percent_used` (0–100), `resets_at` opc. (ISO 8601)}], `cost_usd` (acumulado de la sesión **en este proceso**: al reanudarla en otro proceso vuelve a empezar), `remote_session` *opc.* (si Remote Control se conectó después) |
 | `command` | el humano ejecuta un comando de barra | `name` (sin argumentos) |
-| `task.set` | cambia la tarea | `task` (`null` = tarea cerrada), `source` (`command`, `env`, `branch`); *opc.*: `title` |
+| `task.set` | cambia la tarea | `task` (`null` = tarea cerrada), `source` (`command`, `env`, `trycore`, `branch`); *opc.*: `title` |
 | `vcs.commit` | un comando de la sesión creó un commit (p. ej. `git commit` desde Bash) | `sha` (completo o abreviado, como lo dio git), *opc.*: `branch`, `repo` (nombre), `tool_use_id`, `files` (número de ficheros cambiados) |
 
 ### 3.1 Reglas de derivación
@@ -124,7 +126,7 @@ Tiempos en `*_ms`; tokens en `usage` = `{ "input", "output", "cache_read", "cach
 | Perfil | Qué sale | Destinos |
 | --- | --- | --- |
 | `completo` | todo, también `text`, `answer`, `input`, rutas y `machine` | cualquiera |
-| `redactado` | sin `text`, `answer`, `input`, `description`, `title`, `cwd`, `links`, `remote_session`, `repo.root`, `repo.remote`, el `reason` del permiso ni `machine`. Los identificadores que escribe el usuario (tarea, rama, comandos propios, tipos de subagente propios, servidores MCP) van como hash `h-xxxxxxxx`: se puede agrupar, no leer. Quedan tipos, tiempos, tokens, nombres de tool, `verb`, `repo.name` y longitudes | cualquiera |
+| `redactado` | sin `text`, `answer`, `input`, `description`, `title`, `cwd`, `links`, `remote_session`, `repo.root`, `repo.remote`, el `reason` del permiso, `machine` ni `account.name`. Los identificadores que escribe el usuario (tarea, rama, comandos propios, tipos de subagente propios, servidores MCP) van como hash `h-xxxxxxxx`: se puede agrupar, no leer. Quedan tipos, tiempos, tokens, nombres de tool, `verb`, `repo.name` y longitudes | cualquiera |
 | `trabajo` | como `redactado`, pero con los identificadores legibles (no salen de la máquina) | solo locales: ficheros y URLs de `localhost`, `127.0.0.1` o `::1` |
 
 - El perfil se aplica **antes** de encolar. Si se endurece (por `/nod privacidad` o al arrancar con otro
@@ -136,9 +138,19 @@ Tiempos en `*_ms`; tokens en `usage` = `{ "input", "output", "cache_read", "cach
 ## 5. Tareas y git
 
 Una sesión puede asociarse a una tarea (historia de usuario, ticket) para medir su costo, por orden de
-preferencia: `/nod tarea <id> [título]`, la variable `NOD_TASK`, o la rama de git si su nombre lleva un id de
-ticket (`feature/ABC-123-login` → `ABC-123`, patrón `[A-Z][A-Z0-9]+-[0-9]+`). Todos los eventos posteriores
-llevan `task`.
+preferencia: `/nod tarea <id> [título]`, la variable `NOD_TASK`, el slice activo del arnés de Trycore, o la rama
+de git si su nombre lleva un id de ticket (`feature/ABC-123-login` → `ABC-123`, patrón `[A-Z][A-Z0-9]+-[0-9]+`).
+Todos los eventos posteriores llevan `task`.
+
+**Arnés de Trycore.** Si el proyecto usa trycore-spec-build-harness, la tarea es la épica de su slice activo
+(`source: "trycore"`), y `title` lleva el título de la épica y sus historias (`Precios · HU-010, HU-011`). Se lee
+de `<raíz del repo>/.claude/state/runtime-projection.json` (la proyección del hub, modos `runtime` y `dual`) o, si
+no existe, de `.claude/state/build-state.json` (`legacy`); manda el primero que exista. Se mira al empezar la
+sesión, justo después de cada orden de la sesión que invoca `slice-ops` (`claim`, `open`, `archive`) y antes de
+cada prompt del humano (`composer`, `cli`, `command`, `sdk`; no en los automáticos, para que una sesión inactiva no
+adopte el slice que otra del mismo árbol acaba de reclamar). Cuando el slice cambia se emite otro `task.set`, y cuando el arnés deja de tener slice activo, uno con `task: null`; si fue tras un `slice-ops` de la propia sesión (el `archive`), la épica se conserva hasta el siguiente prompt del humano, para que la reflexión que sigue al archivo cuente en ella. Nunca pisa una tarea
+fijada con `/nod tarea` o `NOD_TASK`; sí la deducida de la rama. Se lee el estado del árbol de la sesión, no el
+del clon principal: en un frente paralelo cada worktree tiene su slice.
 
 **Proceso y resultado.** Nod mide el proceso (cómo se trabajó); el resultado (qué se entregó, si aguantó) sale
 del historial de git, por ejemplo con chrono. Los une `vcs.commit`: cada commit que crea una sesión queda con
