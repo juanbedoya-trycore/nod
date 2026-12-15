@@ -14,23 +14,25 @@ sale de tu máquina.
 En Claude Code (2.1.296 o más reciente):
 
 ```
-/plugin install nod --marketplace juan52878911/nod
+/plugin install nod --marketplace juanbedoya-trycore/nod
 ```
 
 o desde la terminal, en el perfil que quieras:
 
 ```sh
-claude plugin marketplace add juan52878911/nod
+claude plugin marketplace add juanbedoya-trycore/nod
 claude plugin install nod@nod --scope user
 ```
 
 Abre una sesión nueva y escribe `/nod`.
 
+Si eres del equipo de Trycore, sigue [la guía del equipo](docs/equipo.md).
+
 ### Con Nix (home-manager)
 
 ```nix
 # flake.nix
-inputs.nod.url = "github:juan52878911/nod";
+inputs.nod.url = "github:juanbedoya-trycore/nod";
 
 # módulo de home-manager
 imports = [ inputs.nod.homeManagerModules.default ];
@@ -61,7 +63,7 @@ proyectos) y de `<proyecto>/.opencode/plugins/` (solo ese). El plugin es un fich
 
 ```sh
 mkdir -p ~/.config/opencode/plugins
-curl -fsSL https://raw.githubusercontent.com/juan52878911/nod/main/bundle/opencode.js -o ~/.config/opencode/plugins/nod.js
+curl -fsSL https://raw.githubusercontent.com/juanbedoya-trycore/nod/main/bundle/opencode.js -o ~/.config/opencode/plugins/nod.js
 ```
 
 o, desde un clon, `cp bundle/opencode.js ~/.config/opencode/plugins/nod.js`. Con Nix,
