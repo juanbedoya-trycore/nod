@@ -1,6 +1,7 @@
 // Nod, sin el agente: recibe lo que pasa en la sesión (ya en nombres neutros), lo normaliza a Nod v1, aplica
 // la privacidad, lo numera y lo entrega a cada destino. Cada adaptador (hosts/claude, …) llama a estos métodos
 // con su Platform. Los métodos públicos nunca lanzan: un fallo de Nod no puede romper la sesión.
+import { accountFor } from "./account.js";
 import { resolveConfig, configPath, loadTokenFiles } from "./config.js";
 import type { Config, NodEnv } from "./config.js";
 import { ControlChannel } from "./control/channel.js";
@@ -11,6 +12,7 @@ import type { Draft, NodEvent, Privacy, Source, Usage } from "./events.js";
 import { Normalizer, taskFromBranch } from "./normalize.js";
 import type { CheckDecision, PromptEdit, SessionInfo, StepInfo, ToolCallInfo, ToolResultInfo, TurnEndInfo, UsageSnapshot } from "./normalize.js";
 import { Outbox } from "./outbox.js";
+import { trycoreSlice } from "./trycore.js";
 import type { Transport } from "./outbox.js";
 import { applyPrivacy, isStricter, sinkAllowed, stricter } from "./privacy.js";
 import type { HostInfo, Platform, Timer } from "./platform.js";
@@ -26,6 +28,9 @@ const KEYS = {
 
 /** Tipos que se entregan sin esperar a la ventana del lote. */
 const URGENT = new Set(["turn.end", "session.end", "permission.request", "agent.end"]);
+
+/** Prompts que escribe (o lanza) el humano; los automáticos (`task-notification`, `queue`…) no vuelven a mirar el slice. */
+const PROMPTS_HUMANOS = new Set(["composer", "cli", "command", "sdk"]);
 
 export const USAGE = [
   "uso: /nod [estado | tarea [<id> [título] | fin] | privacidad [completo|redactado|trabajo] | pausa | reanuda | emparejar | aprobadores [quitar <kid>] | lejos | cerca | ayuda]",
@@ -67,6 +72,12 @@ export class NodEngine {
   private timer: Timer | undefined;
   private stats = freshStats();
   private session: string | undefined;
+  /** De dónde salió la tarea en curso (`command`, `env`, `trycore`, `branch`): lo que fija el humano no se pisa. */
+  private taskSource: string | undefined;
+  /** Raíz del proyecto de la sesión, donde se busca el estado del arnés de Trycore. */
+  private root: string | undefined;
+  /** Llamadas a Bash de esta sesión que invocan `slice-ops` (al terminar se vuelve a mirar el slice). */
+  private readonly sliceOps = new Set<string>();
   /** Todo el trabajo va en fila: el adaptador no espera (no retrasa al agente) y el orden se conserva. */
   private chain: Promise<void> = Promise.resolve();
   /** Esta ejecución del agente (un proceso): `seq` empieza en 1 y es único dentro de ella (Nod v1 §1.3). */
@@ -87,12 +98,13 @@ export class NodEngine {
       this.started.add(session);
       this.stats = freshStats();
       const out = this.norm.sessionStart(now, session, info);
-      if (this.norm.task === undefined) {
-        // Tarea: NOD_TASK; si no, el id de ticket que lleve el nombre de la rama (docs/nod-v1.md §5).
-        const fromBranch = taskFromBranch(info.repo?.branch);
-        if (rt.config.task !== undefined) out.push(...this.norm.setTask(now, session, rt.config.task, undefined, "env"));
-        else if (fromBranch !== undefined) out.push(...this.norm.setTask(now, session, fromBranch, undefined, "branch"));
-      }
+      this.root = info.repo?.root ?? info.cwd;
+      // Tarea: NOD_TASK; si no, el slice activo del arnés de Trycore; si no, el id de ticket que lleve el nombre
+      // de la rama (docs/nod-v1.md §5).
+      if (this.norm.task === undefined && rt.config.task !== undefined) out.push(...this.setTask(now, session, rt.config.task, undefined, "env"));
+      out.push(...(await this.harnessTask(p, now, session)));
+      const fromBranch = taskFromBranch(info.repo?.branch);
+      if (this.norm.task === undefined && fromBranch !== undefined) out.push(...this.setTask(now, session, fromBranch, undefined, "branch"));
       this.channel.sessionStarted(p, this.ctx(rt), session);
       return out;
     });
@@ -106,7 +118,13 @@ export class NodEngine {
   }
 
   async promptSubmit(p: Platform, session: string, text: string, origin: string): Promise<void> {
-    await this.guard(p, "prompt.submit", async (now) => this.norm.promptSubmit(now, session, { text, origin }));
+    // El slice puede cambiar entre prompts del humano: se vuelve a mirar. Los prompts automáticos (avisos de
+    // tareas en segundo plano, colas) no: a una sesión inactiva le llegaban y adoptaba el slice que otra sesión
+    // del mismo árbol acababa de reclamar (sandbox hello-world).
+    await this.guard(p, "prompt.submit", async (now) => [
+      ...(PROMPTS_HUMANOS.has(origin) ? await this.harnessTask(p, now, session) : []),
+      ...this.norm.promptSubmit(now, session, { text, origin }),
+    ]);
   }
 
   async turnStart(p: Platform, session: string, turn: string, agent?: string): Promise<void> {
@@ -134,6 +152,9 @@ export class NodEngine {
   }
 
   async toolCall(p: Platform, session: string, c: ToolCallInfo): Promise<void> {
+    // Un `slice-ops` (claim, archive…) cambia el slice a mitad de turno: se vuelve a mirar al terminar esa orden.
+    const cmd = (c.input as { command?: unknown } | undefined)?.command;
+    if (/^bash$/i.test(c.tool) && typeof cmd === "string" && /slice-ops/.test(cmd)) this.sliceOps.add(c.toolUseId);
     await this.guard(p, "tool.call", async (now) => this.norm.toolCall(now, session, c));
   }
 
@@ -184,7 +205,13 @@ export class NodEngine {
   }
 
   async toolResult(p: Platform, session: string, r: ToolResultInfo): Promise<void> {
-    await this.guard(p, "tool.result", async (now) => this.norm.toolResult(now, session, r));
+    const slice = this.sliceOps.delete(r.toolUseId);
+    await this.guard(p, "tool.result", async (now) => [
+      ...this.norm.toolResult(now, session, r),
+      // Tras el archive el slice desaparece, pero lo que sigue en el turno (la reflexión) es trabajo de esa
+      // épica: se conserva hasta el siguiente prompt del humano.
+      ...(slice ? await this.harnessTask(p, now, session, true) : []),
+    ]);
   }
 
   async agentSpawn(p: Platform, session: string, a: Parameters<Normalizer["agentSpawn"]>[2]): Promise<void> {
@@ -289,7 +316,26 @@ export class NodEngine {
     const s: Source = { instance: rt.config.instance, run, host: rt.info.host, profile: rt.info.profile, privacy };
     if (rt.info.hostVersion !== undefined) s.host_version = rt.info.hostVersion;
     if (rt.info.machine !== undefined && privacy === "completo") s.machine = rt.info.machine;
+    if (rt.info.account !== undefined) s.account = accountFor(rt.info.account, privacy);
     return s;
+  }
+
+  private setTask(now: number, session: string, task: string | undefined, title: string | undefined, source: string): Draft[] {
+    this.taskSource = task === undefined && source !== "command" ? undefined : source;
+    return this.norm.setTask(now, session, task, title, source);
+  }
+
+  /**
+   * La tarea según el slice activo del arnés de Trycore, si cambió. No pisa lo que fijó el humano (`/nod tarea`,
+   * NOD_TASK); sí la rama, que es una pista más débil. Si el arnés deja de tener slice, cierra la tarea que puso,
+   * salvo con `keep`: entonces la conserva (un archive a mitad de turno) y la cierra el siguiente prompt del humano.
+   */
+  private async harnessTask(p: Platform, now: number, session: string, keep = false): Promise<Draft[]> {
+    if (this.taskSource === "command" || this.taskSource === "env" || this.root === undefined) return [];
+    const slice = await trycoreSlice(p.read, this.root);
+    if (slice === undefined) return this.taskSource === "trycore" && !keep ? this.setTask(now, session, undefined, undefined, "trycore") : [];
+    if (this.taskSource === "trycore" && slice.task === this.norm.task) return [];
+    return this.setTask(now, session, slice.task, slice.title, "trycore");
   }
 
   private ctx(rt: Runtime): ChannelContext {
@@ -451,8 +497,8 @@ export class NodEngine {
       const clear = rest.length === 1 && /^(fin|ninguna|none|clear|-)$/i.test(rest[0]!);
       const id = clear ? undefined : rest[0]!;
       const title = clear || rest.length < 2 ? undefined : rest.slice(1).join(" ");
-      if (rt.config.enabled) await this.guard(p, "task.set", async (at) => this.norm.setTask(at, this.session ?? session, id, title, "command"));
-      else this.norm.task = id;
+      if (rt.config.enabled) await this.guard(p, "task.set", async (at) => this.setTask(at, this.session ?? session, id, title, "command"));
+      else [this.norm.task, this.taskSource] = [id, "command"];
       return id === undefined ? "tarea cerrada: lo que sigue no se asocia a ninguna" : `tarea: ${id}${title ? ` (${title})` : ""}. Todo lo que siga en esta sesión cuenta para ella.`;
     }
     return (await this.channel.command(p, this.ctx(rt), v, rest)) ?? USAGE;
@@ -464,7 +510,7 @@ export class NodEngine {
     const tok = (n: number) => (n >= 1_000_000 ? `${(n / 1_000_000).toFixed(1)} M` : n >= 1000 ? `${Math.round(n / 1000)} k` : String(n));
     const lines = [
       rt.config.enabled ? (rt.paused ? "en pausa (los eventos esperan en la cola: /nod reanuda)" : "observando") : "desactivado (NOD_OFF=1)",
-      `  instancia ${rt.config.instance} · perfil ${rt.info.profile} · privacidad ${rt.privacy}${this.norm.task ? ` · tarea ${this.norm.task}` : ""}`,
+      `  instancia ${rt.config.instance} · perfil ${rt.info.profile}${rt.info.account ? ` · cuenta ${rt.info.account.email}` : ""} · privacidad ${rt.privacy}${this.norm.task ? ` · tarea ${this.norm.task}` : ""}`,
       `  configuración: ${rt.config.source}`,
       "  destinos:",
     ];
